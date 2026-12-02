@@ -1,0 +1,169 @@
+<!doctype html>
+<!--
+  OrderFlow operator dashboard. One static page, no framework, served by the
+  API at /dashboard. It only calls the public REST endpoints, so everything you
+  see here you can also do with curl or Swagger (/docs).
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OrderFlow</title>
+<style>
+  :root { --bg:#f6f7fb; --card:#fff; --ink:#111827; --muted:#6b7280; --line:#e5e7eb; --blue:#2563eb; --green:#059669; --red:#dc2626; --amber:#d97706; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color:var(--ink); background:var(--bg); }
+  header { background:#fff; border-bottom:1px solid var(--line); padding:12px 20px; display:flex; gap:16px; align-items:center; }
+  header b { font-size:16px; } header a { color:var(--muted); text-decoration:none; margin-left:auto; }
+  main { max-width:1200px; margin:0 auto; padding:20px; display:grid; gap:16px; grid-template-columns:1fr 1fr; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; }
+  .card h2 { margin:0 0 10px; font-size:15px; } .card p.sub { margin:-6px 0 12px; color:var(--muted); }
+  .wide { grid-column:1 / -1; }
+  table { width:100%; border-collapse:collapse; } th, td { text-align:left; padding:7px 8px; border-top:1px solid var(--line); vertical-align:top; } th { color:var(--muted); font-weight:600; font-size:12px; text-transform:uppercase; border-top:0; }
+  .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:600; background:#eef2ff; color:#3730a3; }
+  .badge.CONFIRMED { background:#d1fae5; color:#065f46; } .badge.CANCELLED, .badge.STOCK_FAILED, .badge.PAYMENT_FAILED { background:#fee2e2; color:#991b1b; }
+  .badge.PAYMENT_PENDING, .badge.PENDING, .badge.STOCK_RESERVED, .badge.PAID { background:#fef3c7; color:#92400e; }
+  label { display:block; font-size:12px; color:var(--muted); margin:8px 0 4px; } input, select { width:100%; padding:8px; border:1px solid var(--line); border-radius:6px; font:inherit; }
+  button { padding:8px 12px; border:0; border-radius:6px; background:var(--blue); color:#fff; font:inherit; cursor:pointer; } button.ghost { background:#fff; color:var(--ink); border:1px solid var(--line); } button:disabled { opacity:.5; cursor:default; }
+  .row { display:flex; gap:8px; align-items:end; flex-wrap:wrap; } .row > * { flex:1; min-width:140px; }
+  .muted { color:var(--muted); } .mono { font-family:ui-monospace, Menlo, monospace; font-size:12px; }
+  .timeline li { margin:2px 0; } .timeline { padding-left:18px; margin:6px 0; }
+  .notice { padding:8px 10px; border-radius:6px; margin-top:8px; font-size:13px; } .notice.ok { background:#ecfdf5; color:#065f46; } .notice.err { background:#fef2f2; color:#991b1b; }
+  details summary { cursor:pointer; color:var(--blue); }
+</style>
+</head>
+<body>
+<header><b>OrderFlow</b><span class="muted">orders · outbox · saga · retries</span><span id="health" class="muted"></span><a href="/docs">Swagger →</a></header>
+<main>
+  <section class="card">
+    <h2>Place an order</h2>
+    <p class="sub">The email decides the scenario: normal → CONFIRMED · contains <span class="mono">fail</span> → payment declined, stock restored · contains <span class="mono">slow</span> → waits for the provider webhook · contains <span class="mono">poison</span> → consumer crashes, retries, dead-letters.</p>
+    <div class="row">
+      <div><label>Scenario / email</label>
+        <select id="email">
+          <option value="ok@example.com">ok@example.com (happy path)</option>
+          <option value="fail@example.com">fail@example.com (payment declined)</option>
+          <option value="slow@example.com">slow@example.com (async payment + webhook)</option>
+          <option value="poison@example.com">poison@example.com (retries → DLQ)</option>
+        </select></div>
+      <div><label>Product</label><select id="product"></select></div>
+      <div style="max-width:90px"><label>Qty</label><input id="qty" type="number" min="1" value="1"></div>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <div><label>Idempotency-Key (reuse it to see the replay)</label><input id="idem" class="mono"></div>
+      <div style="max-width:220px"><label>&nbsp;</label><button id="place">Place order</button></div>
+      <div style="max-width:120px"><label>&nbsp;</label><button id="newkey" class="ghost">New key</button></div>
+    </div>
+    <div id="placeResult"></div>
+  </section>
+
+  <section class="card">
+    <h2>Products &amp; stock</h2>
+    <p class="sub">Stock changes only through reservations and compensations. <span class="mono">version</span> is the optimistic-locking counter.</p>
+    <table><thead><tr><th>Name</th><th>Price</th><th>Stock</th><th>Version</th></tr></thead><tbody id="products"></tbody></table>
+  </section>
+
+  <section class="card wide">
+    <h2>Orders <span class="muted" id="ordersMeta"></span></h2>
+    <p class="sub">Refreshes every 2 seconds. Expand an order to see its event timeline (the outbox rows, in order).</p>
+    <table><thead><tr><th>Created</th><th>Order</th><th>Customer</th><th>Total</th><th>Status</th><th>Actions</th></tr></thead><tbody id="orders"></tbody></table>
+  </section>
+
+  <section class="card wide">
+    <h2>Dead-letter queue <span class="muted" id="dlqMeta"></span></h2>
+    <p class="sub">Messages that failed all retries. Replay sends one back to its origin queue.</p>
+    <table><thead><tr><th>Message</th><th>Origin queue</th><th>Attempts</th><th>Last error</th><th></th></tr></thead><tbody id="dlq"></tbody></table>
+    <div class="muted" style="margin-top:6px">Outbox pending: <span id="outboxPending">–</span></div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const usd = (c) => (c / 100).toLocaleString('en-US', { style: 'currency', currency: 'USD' });
+// Date + time in the browser's locale, e.g. "24 Sep, 11:31:50". Orders from
+// different days are otherwise indistinguishable in the list.
+const when = (s) => new Date(s).toLocaleString(undefined, { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+const api = async (path, opts = {}) => {
+  // Merge default headers with per-call headers (spreading opts AFTER headers
+  // would drop content-type whenever a call passes its own headers).
+  const { headers: extra, ...rest } = opts;
+  const res = await fetch(path, { ...rest, headers: { 'content-type': 'application/json', ...(extra || {}) } });
+  const text = await res.text(); let body; try { body = JSON.parse(text); } catch { body = text; }
+  return { status: res.status, headers: res.headers, body };
+};
+const newKey = () => 'ui-' + Math.random().toString(36).slice(2, 10);
+$('idem').value = newKey(); $('newkey').onclick = () => ($('idem').value = newKey());
+const open = new Set(); // order ids whose timeline is expanded
+
+async function loadProducts() {
+  const { body } = await api('/products');
+  const sel = $('product'); const current = sel.value;
+  sel.innerHTML = body.map((p) => `<option value="${p.id}">${p.name} (${p.stock} in stock)</option>`).join('');
+  if (current) sel.value = current;
+  $('products').innerHTML = body.map((p) => `<tr><td>${p.name}</td><td>${usd(p.priceCents)}</td><td>${p.stock}</td><td class="mono">${p.version}</td></tr>`).join('');
+}
+
+async function loadOrders() {
+  const { body } = await api('/orders');
+  $('ordersMeta').textContent = `(${body.length})`;
+  $('orders').innerHTML = body.map((o) => `
+    <tr>
+      <td class="muted">${when(o.createdAt)}</td>
+      <td class="mono">${o.id.slice(-8)}</td>
+      <td>${o.customerEmail}</td>
+      <td>${usd(o.totalCents)}</td>
+      <td><span class="badge ${o.status}">${o.status}</span>${o.reason ? `<div class="muted">${o.reason}</div>` : ''}</td>
+      <td>
+        <button class="ghost" onclick="toggle('${o.id}')">${open.has(o.id) ? 'Hide' : 'Timeline'}</button>
+        ${o.status === 'PAYMENT_PENDING' ? `<button onclick="webhook('${o.id}','succeeded')">Provider: succeeded</button> <button class="ghost" onclick="webhook('${o.id}','failed')">Provider: failed</button>` : ''}
+      </td>
+    </tr>
+    ${open.has(o.id) ? `<tr><td colspan="6" id="tl-${o.id}" class="muted">loading…</td></tr>` : ''}`).join('');
+  for (const id of open) renderTimeline(id);
+}
+
+async function renderTimeline(id) {
+  const { body } = await api('/orders/' + id); const cell = $('tl-' + id); if (!cell) return;
+  cell.innerHTML = `<div><b>Items:</b> ${body.items.map((i) => `${i.qty} × ${i.name || i.productId.slice(-6)}`).join(', ')}
+    ${body.payment ? ` · <b>Payment:</b> ${body.payment.status} <span class="mono">${body.payment.providerRef}</span>` : ''}</div>
+    <ol class="timeline">${(body.timeline || []).map((e) => `<li><span class="mono">${when(e.at)}</span> ${e.type} ${e.published ? '' : '<span class="muted">(not yet published)</span>'}</li>`).join('')}</ol>`;
+}
+window.toggle = (id) => { open.has(id) ? open.delete(id) : open.add(id); loadOrders(); };
+
+window.webhook = async (id, status) => {
+  const r = await api(`/admin/orders/${id}/simulate-webhook`, { method: 'POST', body: JSON.stringify({ status }) });
+  notify(r.status < 300 ? 'ok' : 'err', r.status < 300 ? `Webhook delivered (${status}), signature verified.` : `Webhook failed: ${JSON.stringify(r.body)}`);
+  loadOrders();
+};
+
+async function loadDlq() {
+  const [{ body }, pending] = await Promise.all([api('/admin/dlq'), api('/outbox/pending')]);
+  const list = Array.isArray(body) ? body : body.messages || [];
+  $('dlqMeta').textContent = `(${list.length})`;
+  $('outboxPending').textContent = typeof pending.body === 'object' ? (pending.body.pending ?? JSON.stringify(pending.body)) : pending.body;
+  $('dlq').innerHTML = list.length ? list.map((m) => `<tr>
+      <td class="mono">${m.messageId || m.id} <div class="muted">${m.type || m.routingKey || ''}</div></td>
+      <td class="mono">${m.originQueue || m.origin || ''}</td><td>${m.attempts ?? ''}</td>
+      <td class="muted">${m.lastError || ''}</td>
+      <td><button class="ghost" onclick="replay('${m.messageId || m.id}')">Replay</button></td></tr>`).join('')
+    : '<tr><td colspan="5" class="muted">empty</td></tr>';
+}
+window.replay = async (id) => { const r = await api(`/admin/dlq/${id}/replay`, { method: 'POST' }); notify(r.status < 300 ? 'ok' : 'err', JSON.stringify(r.body)); loadDlq(); };
+
+$('place').onclick = async () => {
+  $('place').disabled = true;
+  const r = await api('/orders', { method: 'POST', headers: { 'Idempotency-Key': $('idem').value },
+    body: JSON.stringify({ customerEmail: $('email').value, items: [{ productId: $('product').value, qty: Number($('qty').value) }] }) });
+  const replayed = r.headers.get('idempotent-replayed') === 'true';
+  if (r.status < 300) { notify('ok', `${replayed ? 'Replayed the stored response for this Idempotency-Key' : 'Order created'}: <span class="mono">${r.body.id}</span> → ${r.body.status}`); open.add(r.body.id); }
+  else notify('err', `${r.status}: ${r.body.message || JSON.stringify(r.body)}`);
+  $('place').disabled = false; refresh();
+};
+
+function notify(kind, html) { $('placeResult').innerHTML = `<div class="notice ${kind}">${html}</div>`; }
+async function refresh() { try { await Promise.all([loadProducts(), loadOrders(), loadDlq()]); } catch (e) { console.error(e); } }
+async function health() { try { const { body } = await api('/health'); $('health').textContent = `db ${body.db ? '✓' : '✗'} · rabbit ${body.rabbit ? '✓' : '✗'}`; } catch { $('health').textContent = 'API unreachable'; } }
+refresh(); health(); setInterval(refresh, 2000); setInterval(health, 10000);
+</script>
+</body>
+</html>

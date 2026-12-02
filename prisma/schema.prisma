@@ -1,0 +1,106 @@
+// OrderFlow data model. Every table maps to one distributed-systems concern:
+//   Product.version      -> optimistic locking
+//   IdempotencyKey       -> safe retries of POST /orders
+//   OutboxEvent          -> transactional outbox (events saved with the state change)
+//   InboxMessage         -> idempotent consumers (at-least-once delivery is fine)
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Product {
+  id         String      @id @default(cuid())
+  name       String
+  priceCents Int
+  stock      Int
+  version    Int         @default(0)
+  items      OrderItem[]
+}
+
+enum OrderStatus {
+  PENDING
+  STOCK_RESERVED
+  STOCK_FAILED
+  PAYMENT_PENDING
+  PAID
+  PAYMENT_FAILED
+  CONFIRMED
+  CANCELLED
+}
+
+model Order {
+  id            String      @id @default(cuid())
+  customerEmail String
+  status        OrderStatus @default(PENDING)
+  totalCents    Int
+  reason        String?
+  createdAt     DateTime    @default(now())
+  updatedAt     DateTime    @updatedAt
+  items         OrderItem[]
+  payment       Payment?
+
+  @@index([status, createdAt])
+}
+
+model OrderItem {
+  id         String  @id @default(cuid())
+  orderId    String
+  order      Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  productId  String
+  product    Product @relation(fields: [productId], references: [id])
+  qty        Int
+  priceCents Int
+}
+
+enum PaymentStatus {
+  PENDING
+  SUCCEEDED
+  FAILED
+}
+
+model Payment {
+  id          String        @id @default(cuid())
+  orderId     String        @unique
+  order       Order         @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  providerRef String
+  amountCents Int
+  status      PaymentStatus
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+}
+
+model IdempotencyKey {
+  key            String   @id
+  requestHash    String
+  responseStatus Int?
+  responseBody   Json?
+  createdAt      DateTime @default(now())
+}
+
+model OutboxEvent {
+  id            String    @id @default(cuid())
+  aggregateType String
+  aggregateId   String
+  type          String
+  payload       Json
+  createdAt     DateTime  @default(now())
+  publishedAt   DateTime?
+  attempts      Int       @default(0)
+  lastError     String?
+
+  @@index([publishedAt, createdAt])
+  @@index([aggregateId, createdAt])
+}
+
+model InboxMessage {
+  messageId   String
+  consumer    String
+  processedAt DateTime @default(now())
+
+  @@id([messageId, consumer])
+}
